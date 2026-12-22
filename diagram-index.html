@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Azure Diagram Generator — paste Bicep, get a diagram</title>
+<meta name="description" content="Paste Azure Bicep, get an architecture diagram plus cost/security flags. Runs entirely in your browser." />
+<style>
+  :root { color-scheme: light; }
+  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 960px; padding: 0 1rem; color: #111827; }
+  textarea { width: 100%; min-height: 260px; font-family: ui-monospace, monospace; box-sizing: border-box; }
+  pre { background: #f4f4f5; padding: 1rem; overflow-x: auto; }
+  button { padding: .5rem 1rem; margin-right: .5rem; cursor: pointer; }
+  #svg { overflow-x: auto; border: 1px solid #e5e7eb; border-radius: 12px; padding: 8px; }
+  #svg svg { max-width: 100%; height: auto; }
+  .flag-high { color: #b91c1c; } .flag-medium { color: #b45309; } .flag-cost { color: #1d4ed8; }
+</style>
+</head>
+<body>
+<h1>Azure Diagram Generator</h1>
+<p>Paste Bicep. Get an architecture diagram plus cost/security flags.
+Runs entirely in your browser — your code never leaves this page.
+A sample is preloaded so you can see it work immediately.</p>
+<textarea id="input" aria-label="Bicep source"></textarea>
+<p>
+  <button id="run">Generate diagram</button>
+  <button id="dl" disabled>Download SVG</button>
+  <button id="copy" disabled>Copy Mermaid</button>
+</p>
+<h2>Diagram</h2>
+<div id="svg"></div>
+<h2>Mermaid</h2>
+<pre id="mermaid"></pre>
+<h2>Flags</h2>
+<ul id="flags"></ul>
+<p><small>No flags means nothing was spotted by the current checks — not a security guarantee.
+Modules, loops and conditionals are not expanded yet.</small></p>
+<script>
+// MVP Bicep parser — deliberately regex-based, not a Bicep compiler.
+//
+// What it handles (v0.1):
+//   resource <symbol> '<type>@<apiVersion>' = { ... }
+//   - name: 'literal'  (interpolated names are kept verbatim)
+//   - sku: { name: '...' }
+//   - references to other resource symbols, e.g. storage.id, plan.name
+//   - dependsOn: [ symbolA, symbolB ]
+//   - a small set of security/cost-relevant properties (see flags.mjs)
+//
+// Known limits (documented, not hidden): modules, loops (`for`),
+// conditionals (`if`), existing resources, and nested child resources
+// are not expanded yet. That is the next build step, not a silent gap.
+
+const RESOURCE_RE =
+  /resource\s+([A-Za-z_][A-Za-z0-9_]*)\s+'([^'@]+)@([^']+)'\s*=\s*\{/g;
+
+/** Find the index just past the matching `}` for a `{` at `openIdx`. */
+function matchBrace(source, openIdx) {
+  let depth = 0;
+  let inString = false;
+  for (let i = openIdx; i < source.length; i++) {
+    const ch = source[i];
+    if (inString) {
+      if (ch === "'") inString = false;
+      continue;
+    }
+    if (ch === "'") inString = true;
+    else if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return source.length; // unbalanced input: take the rest, don't crash
+}
+
+function firstMatch(body, re) {
+  const m = body.match(re);
+  return m ? m[1] : null;
+}
+
+/**
+ * Parse Bicep source into resources + dependency edges.
+ * Edge direction: dependency -> dependent (build order, reads left-to-right).
+ * @returns {{resources: Array, edges: Array<{from:string,to:string}>}}
+ */
+function parseBicep(source) {
+  const resources = [];
+  const bodies = new Map();
+
+  for (const m of source.matchAll(RESOURCE_RE)) {
+    const [, symbol, type, apiVersion] = m;
+    const openIdx = m.index + m[0].length - 1;
+    const endIdx = matchBrace(source, openIdx);
+    const body = source.slice(openIdx, endIdx);
+    bodies.set(symbol, body);
+
+    resources.push({
+      symbol,
+      type,
+      apiVersion,
+      // Short label for diagrams: Microsoft.Storage/storageAccounts -> storageAccounts
+      shortType: type.split('/').pop(),
+      name: firstMatch(body, /\bname:\s*'([^']*)'/),
+      sku: firstMatch(body, /\bsku:\s*\{[^}]*\bname:\s*'([^']*)'/s),
+      body,
+    });
+  }
+
+  const symbols = new Set(resources.map((r) => r.symbol));
+  const edgeKeys = new Set();
+  const edges = [];
+
+  for (const resource of resources) {
+    const body = bodies.get(resource.symbol);
+    // Any reference `otherSymbol.` or a bare symbol inside dependsOn: [ ... ]
+    const refs = new Set();
+    for (const ref of body.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\./g)) {
+      if (symbols.has(ref[1]) && ref[1] !== resource.symbol) refs.add(ref[1]);
+    }
+    const dependsOn = body.match(/\bdependsOn:\s*\[([^\]]*)\]/s);
+    if (dependsOn) {
+      for (const ref of dependsOn[1].matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+        if (symbols.has(ref[1]) && ref[1] !== resource.symbol) refs.add(ref[1]);
+      }
+    }
+    for (const from of refs) {
+      const key = `${from}->${resource.symbol}`;
+      if (!edgeKeys.has(key)) {
+        edgeKeys.add(key);
+        edges.push({ from, to: resource.symbol });
+      }
+    }
+  }
+
+  return { resources, edges };
+}
+
+// Cost/security flags: plain heuristics over the resource body text.
+// Each flag names the property that triggered it so a reader can verify
+// it in their own Bicep in seconds. No flag = "nothing spotted by these
+// checks", never "this is secure/cheap" — the UI must say so.
+
+const RULES = [
+  {
+    id: 'public-blob-access',
+    severity: 'high',
+    test: (b) => /allowBlobPublicAccess:\s*true/.test(b),
+    message: 'allowBlobPublicAccess: true — blobs can be publicly readable.',
+  },
+  {
+    id: 'https-not-enforced',
+    severity: 'high',
+    test: (b) =>
+      /supportsHttpsTrafficOnly:\s*false/.test(b) || /\bhttpsOnly:\s*false/.test(b),
+    message: 'HTTPS-only is off (supportsHttpsTrafficOnly/httpsOnly: false).',
+  },
+  {
+    id: 'public-network-access',
+    severity: 'medium',
+    test: (b) => /publicNetworkAccess:\s*'Enabled'/.test(b),
+    message: "publicNetworkAccess: 'Enabled' — reachable from the public internet.",
+  },
+  {
+    id: 'old-tls',
+    severity: 'medium',
+    test: (b) => /minimumTlsVersion:\s*'TLS1_[01]'/.test(b),
+    message: 'minimumTlsVersion below TLS 1.2.',
+  },
+  {
+    id: 'premium-sku',
+    severity: 'cost',
+    test: (r) => r.sku != null && /^(Premium|P\d|EP\d)/i.test(r.sku),
+    message: 'Premium-tier SKU — check this tier is actually needed.',
+    usesResource: true,
+  },
+];
+
+/** @returns {Array<{symbol:string,id:string,severity:string,message:string}>} */
+function flagResources(resources) {
+  const flags = [];
+  for (const resource of resources) {
+    for (const rule of RULES) {
+      const hit = rule.usesResource ? rule.test(resource) : rule.test(resource.body);
+      if (hit) {
+        flags.push({
+          symbol: resource.symbol,
+          id: rule.id,
+          severity: rule.severity,
+          message: rule.message,
+        });
+      }
+    }
+  }
+  return flags;
+}
+
+// Render parsed Bicep as Mermaid (GitHub/Markdown-native) and as a
+// dependency-free SVG (visual proof for the demo page / LinkedIn).
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// Keep box text inside the box; full value stays in <title> for hover.
+function clip(s, max) {
+  const t = String(s ?? '');
+  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+}
+
+function label(resource) {
+  // Escape user text first, then add our own <br/> separators, so a
+  // resource name can never inject Mermaid/HTML markup.
+  const clean = (v) => esc(v).replace(/[[\]]/g, '');
+  const name = resource.name ? `<br/>${clean(resource.name)}` : '';
+  const sku = resource.sku ? `<br/>SKU: ${clean(resource.sku)}` : '';
+  return `${clean(resource.shortType)}${name}${sku}`;
+}
+
+/** @param {{resources: Array, edges: Array}} parsed */
+function toMermaid(parsed) {
+  const lines = ['flowchart LR'];
+  for (const resource of parsed.resources) {
+    lines.push(`  ${resource.symbol}["${label(resource)}"]`);
+  }
+  for (const edge of parsed.edges) {
+    lines.push(`  ${edge.from} --> ${edge.to}`);
+  }
+  return lines.join('\n');
+}
+
+// --- SVG renderer: layered left-to-right, no dependencies ---
+function toSvg(parsed) {
+  const res = parsed.resources || [];
+  const edges = parsed.edges || [];
+  if (!res.length) {
+    return '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="120" viewBox="0 0 640 120"><rect width="640" height="120" fill="#fff"/><text x="320" y="65" text-anchor="middle" font-family="system-ui" font-size="15" fill="#444">No resources found</text></svg>';
+  }
+
+  // Longest-path layering, capped at res.length - 1 so a dependency
+  // cycle (invalid Bicep, but paste-able) cannot blow up the canvas
+  // with empty columns.
+  const maxLayer = res.length - 1;
+  const layer = new Map(res.map((r) => [r.symbol, 0]));
+  for (let i = 0; i < res.length; i++) {
+    let changed = false;
+    for (const e of edges) {
+      if (!layer.has(e.from) || !layer.has(e.to)) continue;
+      const next = Math.min(maxLayer, layer.get(e.from) + 1);
+      if (next > layer.get(e.to)) {
+        layer.set(e.to, next);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  const cols = new Map();
+  for (const r of res) {
+    const l = layer.get(r.symbol);
+    if (!cols.has(l)) cols.set(l, []);
+    cols.get(l).push(r);
+  }
+  // Compact: renumber used layers to 0..n-1 (no empty columns).
+  const usedLayers = [...cols.keys()].sort((a, b) => a - b);
+  const colIndex = new Map(usedLayers.map((l, i) => [l, i]));
+
+  const W = 230, H = 76, GX = 70, GY = 28, PAD = 30;
+  const maxRows = Math.max(...[...cols.values()].map((c) => c.length));
+  const width = PAD * 2 + usedLayers.length * (W + GX) - GX;
+  const height = PAD * 2 + maxRows * (H + GY) - GY + 34;
+
+  const pos = new Map();
+  for (const [l, col] of cols) {
+    col.forEach((r, i) =>
+      pos.set(r.symbol, {
+        x: PAD + colIndex.get(l) * (W + GX),
+        y: PAD + 34 + i * (H + GY),
+      }),
+    );
+  }
+
+  let out = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="Azure architecture diagram">`;
+  out += `<rect width="${width}" height="${height}" fill="#ffffff"/><text x="${PAD}" y="24" font-family="system-ui" font-size="16" font-weight="700" fill="#111827">Azure architecture</text>`;
+  out += '<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#2563eb"/></marker></defs>';
+
+  for (const e of edges) {
+    const a = pos.get(e.from);
+    const b = pos.get(e.to);
+    if (!a || !b) continue;
+    const x1 = a.x + W, y1 = a.y + H / 2, x2 = b.x, y2 = b.y + H / 2;
+    const mx = (x1 + x2) / 2;
+    out += `<path d="M${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2 - 4} ${y2}" fill="none" stroke="#2563eb" stroke-width="2" marker-end="url(#a)"/>`;
+  }
+
+  for (const r of res) {
+    const p = pos.get(r.symbol);
+    const fullName = r.name || r.symbol;
+    out += `<g><title>${esc(r.type || r.shortType)} — ${esc(fullName)}</title>`;
+    out += `<rect x="${p.x}" y="${p.y}" width="${W}" height="${H}" rx="12" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>`;
+    out += `<text x="${p.x + 14}" y="${p.y + 26}" font-family="system-ui" font-size="14" font-weight="700" fill="#111827">${esc(clip(r.shortType, 26))}</text>`;
+    out += `<text x="${p.x + 14}" y="${p.y + 46}" font-family="system-ui" font-size="12" fill="#374151">${esc(clip(fullName, 30))}</text>`;
+    if (r.sku) {
+      out += `<text x="${p.x + 14}" y="${p.y + 64}" font-family="system-ui" font-size="11" fill="#1d4ed8">SKU: ${esc(clip(r.sku, 26))}</text>`;
+    }
+    out += '</g>';
+  }
+  return out + '</svg>';
+}
+
+function analyzeBicep(source) {
+     const parsed = parseBicep(source);
+     return {
+       resources: parsed.resources.map(({ body, ...rest }) => rest),
+       edges: parsed.edges,
+       mermaid: toMermaid(parsed),
+       svg: toSvg(parsed),
+       flags: flagResources(parsed.resources),
+     };
+   }
+const SAMPLE = "// Sample: a small web app + storage + key vault stack.\n// Intentionally contains two flag-worthy settings so the demo shows\n// the flags working: public blob access and a Premium SKU.\nparam location string = resourceGroup().location\n\nresource plan 'Microsoft.Web/serverfarms@2023-12-01' = {\n  name: 'plan-demo'\n  location: location\n  sku: {\n    name: 'P1v3'\n  }\n}\n\nresource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {\n  name: 'stdemo2027'\n  location: location\n  sku: {\n    name: 'Standard_LRS'\n  }\n  kind: 'StorageV2'\n  properties: {\n    allowBlobPublicAccess: true\n    supportsHttpsTrafficOnly: true\n    minimumTlsVersion: 'TLS1_2'\n  }\n}\n\nresource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {\n  name: 'kv-demo-2027'\n  location: location\n  properties: {\n    publicNetworkAccess: 'Disabled'\n    sku: {\n      family: 'A'\n      name: 'standard'\n    }\n  }\n}\n\nresource app 'Microsoft.Web/sites@2023-12-01' = {\n  name: 'app-demo-2027'\n  location: location\n  properties: {\n    serverFarmId: plan.id\n    httpsOnly: true\n    siteConfig: {\n      appSettings: [\n        {\n          name: 'StorageConnection'\n          value: storage.properties.primaryEndpoints.blob\n        }\n        {\n          name: 'KeyVaultUri'\n          value: vault.properties.vaultUri\n        }\n      ]\n    }\n  }\n}\n";
+const input = document.getElementById('input');
+const mermaidEl = document.getElementById('mermaid');
+const flagsEl = document.getElementById('flags');
+const svgEl = document.getElementById('svg');
+const dl = document.getElementById('dl');
+const copyBtn = document.getElementById('copy');
+let lastSvg = '', lastMermaid = '';
+function escHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+function run() {
+  const result = analyzeBicep(input.value);
+  lastSvg = result.svg;
+  lastMermaid = result.mermaid;
+  svgEl.innerHTML = result.svg;
+  dl.disabled = !result.resources.length;
+  copyBtn.disabled = !result.resources.length;
+  mermaidEl.textContent = result.resources.length
+    ? result.mermaid
+    : 'No resources found. Expected: resource <name> \'<type>@<version>\' = { ... }';
+  flagsEl.innerHTML = result.flags.length
+    ? result.flags.map((f) =>
+        '<li class="flag-' + f.severity + '">[' + f.severity + '] ' +
+        escHtml(f.symbol) + ': ' + escHtml(f.message) + '</li>').join('')
+    : '<li>None spotted by the current checks.</li>';
+}
+document.getElementById('run').addEventListener('click', run);
+dl.addEventListener('click', () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([lastSvg], { type: 'image/svg+xml' }));
+  a.download = 'azure-diagram.svg';
+  a.click();
+  URL.revokeObjectURL(a.href);
+});
+copyBtn.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(lastMermaid);
+    copyBtn.textContent = 'Copied';
+    setTimeout(() => { copyBtn.textContent = 'Copy Mermaid'; }, 1500);
+  } catch { copyBtn.textContent = 'Copy failed — select text above'; }
+});
+input.value = SAMPLE;
+run();
+</script>
+</body>
+</html>
